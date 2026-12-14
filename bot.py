@@ -10,6 +10,7 @@ from datetime import date, timedelta
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup, Update
+from telegram.error import BadRequest
 from telegram.ext import (ApplicationBuilder, CallbackQueryHandler,
                           CommandHandler, ContextTypes)
 
@@ -23,6 +24,7 @@ SLOTS = ["10:00", "11:00", "12:00", "14:00", "15:00", "16:00", "17:00"]
 DAYS_AHEAD = 7
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # keep the bot token out of logs
 
 
 def db() -> sqlite3.Connection:
@@ -49,6 +51,7 @@ def taken(day: str) -> set:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.clear()
     kb = [[Btn(s, callback_data=f"svc:{i}")] for i, s in enumerate(SERVICES)]
+    kb.append([Btn("✖ Cancel", callback_data="stop")])
     await update.effective_message.reply_text("Hi! Choose a service:", reply_markup=Markup(kb))
 
 
@@ -66,43 +69,83 @@ async def my_bookings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await update.message.reply_text(f"{service}\n{day} at {slot}", reply_markup=kb)
 
 
+def back(target: str) -> list:
+    """Bottom row of every step: go one step back, or cancel the whole booking."""
+    return [Btn("« Back", callback_data=f"back:{target}"), Btn("✖ Cancel", callback_data="stop")]
+
+
+async def show_services(q) -> None:
+    kb = [[Btn(s, callback_data=f"svc:{i}")] for i, s in enumerate(SERVICES)]
+    kb.append([Btn("✖ Cancel", callback_data="stop")])
+    await q.edit_message_text("Choose a service:", reply_markup=Markup(kb))
+
+
+async def show_days(q) -> None:
+    today = date.today()
+    kb = [[Btn((today + timedelta(d)).strftime("%a %d.%m"),
+               callback_data=f"day:{(today + timedelta(d)).isoformat()}")]
+          for d in range(1, DAYS_AHEAD + 1)]
+    kb.append(back("svc"))
+    await q.edit_message_text("Choose a day:", reply_markup=Markup(kb))
+
+
+async def show_slots(q, day: str) -> None:
+    free = [s for s in SLOTS if s not in taken(day)]
+    kb = [[Btn(s, callback_data=f"slot:{s}")] for s in free]
+    kb.append(back("day"))
+    text = f"Free times on {day}:" if free else "No free slots that day. Pick another day."
+    await q.edit_message_text(text, reply_markup=Markup(kb))
+
+
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
-    await q.answer()
+    try:
+        await q.answer()
+    except BadRequest:
+        pass  # the query is too old (slow network / double tap); carry on anyway
     kind, _, value = q.data.partition(":")
     ud = context.user_data
 
     if kind == "svc":
         ud["service"] = SERVICES[int(value)]
-        today = date.today()
-        kb = [[Btn((today + timedelta(d)).strftime("%a %d.%m"),
-                   callback_data=f"day:{(today + timedelta(d)).isoformat()}")]
-              for d in range(1, DAYS_AHEAD + 1)]
-        await q.edit_message_text("Choose a day:", reply_markup=Markup(kb))
+        await show_days(q)
 
     elif kind == "day":
         ud["day"] = value
-        free = [s for s in SLOTS if s not in taken(value)]
-        if not free:
-            await q.edit_message_text("No free slots that day. Press /start and pick another day.")
-            return
-        kb = [[Btn(s, callback_data=f"slot:{s}")] for s in free]
-        await q.edit_message_text(f"Free times on {value}:", reply_markup=Markup(kb))
+        await show_slots(q, value)
 
     elif kind == "slot":
         ud["slot"] = value
-        kb = [[Btn("Confirm", callback_data="ok"), Btn("Start over", callback_data="again")]]
+        kb = [[Btn("Confirm", callback_data="ok")], back("slot")]
         text = f"{ud['service']}\n{ud['day']} at {value}\n\nConfirm the booking?"
         await q.edit_message_text(text, reply_markup=Markup(kb))
 
+    elif kind == "back":  # one step back; value = the screen to return to
+        if value == "svc":
+            ud.clear()
+            await show_services(q)
+        elif value == "day" and "service" in ud:
+            await show_days(q)
+        elif value == "slot" and "day" in ud:
+            await show_slots(q, ud["day"])
+        else:
+            await q.edit_message_text("Session expired. Press /start to begin again.")
+
+    elif kind == "stop":  # the customer changed their mind: drop everything
+        ud.clear()
+        await q.edit_message_text("Cancelled. Press /start whenever you want to book.")
+
     elif kind == "ok":
+        if not {"service", "day", "slot"} <= ud.keys():
+            await q.edit_message_text("Session expired. Press /start to begin again.")
+            return
         try:
             with db() as conn:
                 conn.execute(
                     "INSERT INTO bookings (user_id, name, service, day, slot) VALUES (?, ?, ?, ?, ?)",
                     (q.from_user.id, q.from_user.full_name, ud["service"], ud["day"], ud["slot"]),
                 )
-        except (sqlite3.IntegrityError, KeyError):
+        except sqlite3.IntegrityError:
             await q.edit_message_text("Sorry, this time was just taken. Press /start to choose another.")
             return
         await q.edit_message_text(f"Booked: {ud['service']}, {ud['day']} at {ud['slot']}. See you!")
@@ -111,11 +154,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 ADMIN_ID, f"New booking: {q.from_user.full_name}\n{ud['service']}\n{ud['day']} at {ud['slot']}")
         ud.clear()
 
-    elif kind == "again":
-        ud.clear()
-        kb = [[Btn(s, callback_data=f"svc:{i}")] for i, s in enumerate(SERVICES)]
-        await q.edit_message_text("Choose a service:", reply_markup=Markup(kb))
-
     elif kind == "del":
         with db() as conn:
             conn.execute("DELETE FROM bookings WHERE id = ? AND user_id = ?", (int(value), q.from_user.id))
@@ -123,7 +161,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def main() -> None:
-    app = ApplicationBuilder().token(TOKEN).build()
+    app = (ApplicationBuilder().token(TOKEN)
+           .connect_timeout(30).read_timeout(30).write_timeout(30).pool_timeout(30).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("my", my_bookings))
     app.add_handler(CallbackQueryHandler(on_button))
